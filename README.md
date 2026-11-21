@@ -31,6 +31,7 @@ CI_PACKAGER_DATA_DIR=./data uvicorn app.main:app --port 8000
 | GET | `/jobs` | list jobs, newest first (`limit`, `offset`) |
 | GET | `/jobs/{id}` | job state, both attempt states, winner, artifact metadata |
 | GET | `/jobs/{id}/artifact` | download the published ZIP (`X-Artifact-SHA256`, `X-Artifact-Round`) |
+| GET | `/jobs/{id}/delta?base_sha256=…` | incremental download: binary patch from the cached ZIP to this job's ZIP, or a JSON fallback with the plain download URL |
 | GET | `/jobs/{id}/winner` | winner record for one job |
 | GET | `/winners` | winner records for every published job |
 | GET | `/healthz` | liveness + counters |
@@ -60,6 +61,38 @@ Limits (env): `CI_PACKAGER_MAX_FILES` (20), `CI_PACKAGER_MAX_FILE_BYTES`
 * A restart marks in-flight jobs `interrupted`; published artifacts and winner
   records stay downloadable.
 
+### Incremental downloads for CI runners
+
+A runner that already holds an older published ZIP can fetch only the
+difference. `GET /jobs/{id}/delta?base_sha256=<sha256 of the cached ZIP>`
+diffs the cached package (located by its digest among the published
+artifacts) against the job's published ZIP at the entry level: entries whose
+path **and** compressed data are unchanged are copied straight out of the old
+package, even when they sit at different offsets (files added or removed
+shift everything after them). Headers, the central directory and new or
+changed entry data travel as literals inside the patch.
+
+* If the digest matches no published package, or the patch would not be
+  smaller than the full ZIP, the endpoint returns JSON
+  (`patched: false`) with the ordinary `download_url` instead.
+* Otherwise it returns the binary patch (`application/x-zipdelta`,
+  downloadable from `/docs`), which embeds the base and target SHA-256.
+
+`scripts/update_cache.py` (stdlib only) applies either answer to a shared
+cache file:
+
+```bash
+python3 scripts/update_cache.py \
+  --server http://localhost:8000 --job-id <id> --cache /shared/cache/pkg.zip
+```
+
+It rebuilds the target from the local cache (or falls back to a full
+download), verifies the result against the job's published SHA-256, then —
+under an exclusive lock — re-checks that the cache on disk still matches the
+patch's base digest before swapping it in with an atomic `os.replace`. Any
+failure leaves the current cache untouched; concurrent invocations serialise
+on the lock and settle on the same content.
+
 ### Race demo through `/docs`
 
 1. `POST /jobs` with one file and
@@ -77,8 +110,10 @@ Limits (env): `CI_PACKAGER_MAX_FILES` (20), `CI_PACKAGER_MAX_FILE_BYTES`
 app/executor.py      Python ZIP executor (separate process per round)
 app/orchestrator.py  submission, first-wait deadline, retry race, publication
 app/storage.py       SQLite (WAL, FULL sync) jobs/attempts/artifacts
+app/delta.py         ZIP-level patches between two published packages
 app/main.py          FastAPI routes and lifespan/restart reconciliation
-tests/               API, race, restart and executor tests
+tests/               API, race, restart, delta and executor tests
+scripts/update_cache.py  runner-side incremental cache updater (stdlib only)
 scripts/probe.py     optional manual E2E probe
 ```
 

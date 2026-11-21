@@ -96,4 +96,52 @@ echo "-- 4) docs + openapi reachable"
 curl -fsS -o /dev/null -w 'docs=%{http_code}\n' "$BASE/docs"
 curl -fsS -o /dev/null -w 'openapi=%{http_code}\n' "$BASE/openapi.json"
 
+echo "-- 5) delta download + runner cache update"
+head -c 4096 /dev/urandom >"$DATA/shared.bin"
+printf 'keep-v1\n' >"$DATA/keep.txt"
+printf 'brand new\n' >"$DATA/new.txt"
+J1=$(submit -F "files=@$DATA/shared.bin;filename=shared.bin" \
+  -F "files=@$DATA/keep.txt;filename=keep.txt" | jq -r .job_id)
+# keep.txt and shared.bin shift in J2 because new.txt sorts between them
+J2=$(submit -F "files=@$DATA/shared.bin;filename=shared.bin" \
+  -F "files=@$DATA/keep.txt;filename=keep.txt" \
+  -F "files=@$DATA/new.txt;filename=new.txt" | jq -r .job_id)
+for J in "$J1" "$J2"; do
+  for _ in $(seq 1 100); do
+    [ "$(curl -fsS "$BASE/jobs/$J" | jq -r .state)" != "running" ] && break
+    sleep 0.1
+  done
+done
+SHA1=$(curl -fsS "$BASE/jobs/$J1/winner" | jq -r .sha256)
+SHA2=$(curl -fsS "$BASE/jobs/$J2/winner" | jq -r .sha256)
+SIZE2=$(curl -fsS "$BASE/jobs/$J2/winner" | jq -r .size)
+echo "base=$SHA1 target=$SHA2"
+
+echo "-- 5a) delta endpoint returns a binary patch smaller than the package"
+curl -fsS -D "$DATA/delta.hdrs" "$BASE/jobs/$J2/delta?base_sha256=$SHA1" \
+  -o "$DATA/patch.bin"
+grep -qi 'content-type: application/x-zipdelta' "$DATA/delta.hdrs" \
+  || { echo "expected a binary patch"; cat "$DATA/delta.hdrs"; exit 1; }
+grep -qi "x-target-sha256: $SHA2" "$DATA/delta.hdrs" \
+  || { echo "patch targets the wrong digest"; exit 1; }
+PATCH_SIZE=$(stat -c%s "$DATA/patch.bin")
+echo "patch=${PATCH_SIZE}B full=${SIZE2}B"
+[ "$PATCH_SIZE" -lt "$SIZE2" ] || { echo "patch not smaller"; exit 1; }
+
+echo "-- 5b) unknown base falls back to the plain download URL"
+curl -fsS "$BASE/jobs/$J2/delta?base_sha256=0000000000000000000000000000000000000000000000000000000000000000" \
+  | jq -c '{patched,reason,download_url}'
+
+echo "-- 5c) runner script updates the shared cache atomically"
+mkdir -p "$DATA/cache"
+curl -fsS "$BASE/jobs/$J1/artifact" -o "$DATA/cache/pkg.zip"
+python3 -I "$ROOT/scripts/update_cache.py" --server "$BASE" --job-id "$J2" \
+  --cache "$DATA/cache/pkg.zip"
+[ "$(sha256sum "$DATA/cache/pkg.zip" | cut -d' ' -f1)" = "$SHA2" ] \
+  || { echo "cache does not match the published digest"; exit 1; }
+echo "cache updated to $SHA2"
+python3 -I "$ROOT/scripts/update_cache.py" --server "$BASE" --job-id "$J2" \
+  --cache "$DATA/cache/pkg.zip" | grep -q "already current" \
+  && echo "second run is a no-op"
+
 echo "E2E OK ($DATA)"

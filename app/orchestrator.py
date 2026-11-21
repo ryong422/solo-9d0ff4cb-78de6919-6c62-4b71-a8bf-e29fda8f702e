@@ -415,7 +415,11 @@ class Orchestrator:
         row = self.storage.get_artifact(job_id)
         if row is None:
             return None
-        path = self.settings.artifacts_dir / job_id / row["zip_name"]
+        return self.artifact_path_for(row)
+
+    def artifact_path_for(self, row) -> Optional[Path]:
+        """On-disk path of a published artifact row, if the file is there."""
+        path = self.settings.artifacts_dir / row["job_id"] / row["zip_name"]
         return path if path.is_file() else None
 
     def prune_orphan_zips(self) -> int:

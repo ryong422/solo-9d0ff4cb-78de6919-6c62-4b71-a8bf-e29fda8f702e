@@ -410,6 +410,15 @@ class Storage:
         with self._lock:
             return self._row("SELECT * FROM artifacts WHERE job_id = ?", job_id)
 
+    def find_artifact_by_sha256(self, sha256: str) -> Optional[sqlite3.Row]:
+        """Locate a published artifact by its digest (delta base lookup)."""
+        with self._lock:
+            return self._row(
+                "SELECT * FROM artifacts WHERE sha256 = ?"
+                " ORDER BY published_at, job_id LIMIT 1",
+                sha256,
+            )
+
     def get_job(self, job_id: str) -> Optional[JobView]:
         with self._lock:
             return self._job_view(job_id)

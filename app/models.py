@@ -107,3 +107,13 @@ class WinnerRecord(BaseModel):
     file_count: int
     published_at: datetime
     download_url: str
+
+
+class DeltaFallback(BaseModel):
+    """Returned instead of a patch when a plain download is the better deal."""
+
+    patched: bool = False
+    reason: str
+    download_url: str
+    target_sha256: str
+    target_size: int
